@@ -1,0 +1,6 @@
+# YE LAYERS
+
+> A static web page. Pick a Kanye West / Ye album or single and its cover splits into a 3D stack of layers, by depth (Depth Anything V2 Small in the browser) or by color (k-means). Fan project, MIT code, cover art loaded at runtime from Apple's iTunes CDN and not stored in the repo.
+
+- [Source](https://github.com/Gitguy268/ye-layers)
+- [README](https://github.com/Gitguy268/ye-layers/blob/main/README.md)

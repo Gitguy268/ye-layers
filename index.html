@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YE LAYERS</title>
+<meta name="description" content="Pick a Kanye West / Ye album or single and watch its cover split into a 3D stack of layers, by depth or by color. Runs in your browser.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.min.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<header>
+  <a href="#" class="brand">YE LAYERS</a>
+  <nav role="tablist" aria-label="Release type">
+    <button role="tab" data-tab="albums" aria-selected="true">ALBUMS</button>
+    <button role="tab" data-tab="singles" aria-selected="false">SINGLES</button>
+  </nav>
+</header>
+
+<main>
+  <ul id="grid" aria-live="polite"></ul>
+  <p id="note" class="small"></p>
+  <script>if (location.protocol === 'file:') document.getElementById('note').textContent = 'BROWSERS BLOCK THIS PAGE FROM A FILE. DOUBLE-CLICK START.COMMAND INSTEAD.';</script>
+</main>
+
+<footer class="small">
+  FAN PROJECT. NOT AFFILIATED WITH YE, YEEZY OR APPLE. COVER ART © ITS OWNERS, LOADED FROM APPLE'S ITUNES ARTWORK CDN.
+  <a href="https://github.com/Gitguy268/ye-layers">SOURCE</a>
+</footer>
+
+<section id="viewer" hidden aria-label="3D layer view">
+  <canvas id="stage"></canvas>
+  <div class="top">
+    <span id="title"></span>
+    <span id="status" aria-live="polite"></span>
+  </div>
+  <div class="bar">
+    <div class="group" role="group" aria-label="Split by">
+      <button data-mode="depth" aria-pressed="true">DEPTH</button>
+      <button data-mode="color" aria-pressed="false">COLOR</button>
+    </div>
+    <div class="group" role="group" aria-label="Layers">
+      <span>LAYERS</span>
+      <button id="less" aria-label="Fewer layers">−</button>
+      <output id="count">5</output>
+      <button id="more" aria-label="More layers">+</button>
+    </div>
+    <label class="group">SPREAD <input id="spread" type="range" min="0" max="1" step="0.01" value="0.55"></label>
+    <div class="group">
+      <button id="prev" aria-label="Previous cover">←</button>
+      <button id="next" aria-label="Next cover">→</button>
+      <button id="close">CLOSE</button>
+    </div>
+  </div>
+</section>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

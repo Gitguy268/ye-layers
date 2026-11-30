@@ -1,0 +1,24 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node test/layers.test.mjs
+      - name: Check syntax of the page scripts
+        run: for f in app.js catalog.js layers.js; do node --check "$f"; done
+      - name: Check links
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --exclude 'mzstatic\.com' --exclude 'itunes\.apple\.com' README.md CONTRIBUTING.md SECURITY.md NOTICE

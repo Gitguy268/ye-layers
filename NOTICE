@@ -1,0 +1,23 @@
+YE LAYERS
+Copyright (c) 2026 Lucas Van De Weerd. Code under the MIT License (see LICENSE).
+
+Not part of the MIT grant
+-------------------------
+Album and single cover art is not in this repository. The page loads it at
+runtime from Apple's iTunes artwork CDN (is1-ssl.mzstatic.com), looked up with
+the public iTunes Search API. The artwork is copyright its owners.
+
+This is a fan project. It is not affiliated with or endorsed by Ye (Kanye West),
+YEEZY, Apple, or any record label. "YEEZY" is a trademark of its owner and is
+used here only to say there is no affiliation.
+
+The screenshots in docs/ show an original test picture made for this project,
+not real cover art.
+
+Loaded from CDNs at runtime (not bundled)
+-----------------------------------------
+three.js 0.187.0                 MIT          https://github.com/mrdoob/three.js
+transformers.js 4.3.2            Apache-2.0   https://github.com/huggingface/transformers.js
+  (brings ONNX Runtime Web)      MIT          https://github.com/microsoft/onnxruntime
+Depth Anything V2 Small (ONNX)   Apache-2.0   https://huggingface.co/onnx-community/depth-anything-v2-small
+  original model by Yang et al.               https://github.com/DepthAnything/Depth-Anything-V2

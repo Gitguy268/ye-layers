@@ -1,0 +1,266 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { ALBUMS, SINGLES } from './catalog.js';
+import { colorLabels, depthLabels, masks } from './layers.js';
+
+const TRANSFORMERS = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
+const MODEL = 'onnx-community/depth-anything-v2-small';
+const $ = s => document.querySelector(s);
+const art = (url, px) => url.replace(/\/\d+x\d+bb\.(jpg|png)$/, `/${px}x${px}bb.jpg`);
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const lists = { albums: ALBUMS, singles: SINGLES };
+const info = new Map(); // id → { url, year }
+let tab = 'albums';
+
+// ---------- index ----------
+async function loadCatalog() {
+  const ids = [...ALBUMS, ...SINGLES].map(([id]) => id).join(',');
+  try {
+    const res = await fetch(`https://itunes.apple.com/lookup?id=${ids}&country=us`);
+    for (const r of (await res.json()).results) {
+      if (r.artworkUrl100) info.set(r.collectionId, { url: r.artworkUrl100, year: r.releaseDate.slice(0, 4) });
+    }
+  } catch {
+    $('#note').textContent = "COULD NOT REACH APPLE'S CATALOG. CHECK YOUR CONNECTION AND RELOAD.";
+  }
+  renderGrid();
+  route();
+}
+
+const visible = () => lists[tab].filter(([id]) => info.has(id));
+
+function renderGrid() {
+  $('#grid').replaceChildren(...visible().map(([id, name]) => {
+    const li = document.createElement('li');
+    li.innerHTML = `<button><div class="cover"><img loading="lazy" alt=""></div><div class="meta"><span></span><span></span></div></button>`;
+    const img = li.querySelector('img');
+    img.src = art(info.get(id).url, 600);
+    img.alt = `Cover of ${name}`;
+    li.querySelectorAll('.meta span')[0].textContent = name;
+    li.querySelectorAll('.meta span')[1].textContent = info.get(id).year;
+    li.querySelector('button').onclick = () => { location.hash = id; };
+    return li;
+  }));
+}
+
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
+  tab = b.dataset.tab;
+  document.querySelectorAll('[data-tab]').forEach(x => x.setAttribute('aria-selected', x === b));
+  renderGrid();
+});
+
+// ---------- viewer ----------
+const canvas = $('#stage');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.enablePan = false;
+controls.minDistance = 1.6;
+controls.maxDistance = 7;
+const stack = new THREE.Group();
+scene.add(stack);
+
+const FRONT = new THREE.Vector3(0, 0, 4.4), ANGLE = new THREE.Vector3(2.3, 0.85, 3.6);
+const state = { id: 0, name: '', mode: 'depth', k: 5, spread: 0.55, shown: 0, glide: false, token: 0, img: null };
+const labelCache = new Map(); // `${id}|${mode}|${k}` → { labels, w, h }
+const depthCache = new Map(); // id → { data, w, h }
+let depthPipe = null;
+
+const status = t => { $('#status').textContent = t; };
+
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  // keep the whole cover in frame on tall phone screens
+  camera.fov = w < h ? 32 * Math.min(1.9, h / w * 0.85) : 32;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+
+function loadImage(src) {
+  return new Promise((ok, fail) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => ok(img);
+    img.onerror = () => fail(new Error('image failed'));
+    img.src = src;
+  });
+}
+
+function pixels(img, size) {
+  const c = new OffscreenCanvas(size, size), ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, 0, 0, size, size);
+  return ctx.getImageData(0, 0, size, size).data;
+}
+
+async function depthMap(id, src) {
+  if (depthCache.has(id)) return depthCache.get(id);
+  depthPipe ??= (async () => {
+    const { pipeline } = await import(TRANSFORMERS);
+    const progress_callback = p => {
+      if (p.status === 'progress' && p.file?.endsWith('.onnx') && state.mode === 'depth') status(`LOADING DEPTH ${Math.round(p.progress)}%`);
+    };
+    if (navigator.gpu) {
+      try { return await pipeline('depth-estimation', MODEL, { device: 'webgpu', dtype: 'fp16', progress_callback }); } catch {}
+    }
+    return pipeline('depth-estimation', MODEL, { device: 'wasm', dtype: 'q8', progress_callback });
+  })();
+  let pipe;
+  try { pipe = await depthPipe; } catch (e) { depthPipe = null; throw e; }
+  status('READING DEPTH');
+  const { depth } = await pipe(src);
+  const d = { data: depth.data, w: depth.width, h: depth.height };
+  depthCache.set(id, d);
+  return d;
+}
+
+async function labelsFor(mode) {
+  const key = `${state.id}|${mode}|${state.k}`;
+  if (labelCache.has(key)) return labelCache.get(key);
+  let out;
+  if (mode === 'color') {
+    out = { labels: colorLabels(pixels(state.img, 384), state.k), w: 384, h: 384 };
+  } else {
+    const d = await depthMap(state.id, art(info.get(state.id).url, 512));
+    out = { labels: depthLabels(d.data, state.k), w: d.w, h: d.h };
+  }
+  labelCache.set(key, out);
+  return out;
+}
+
+function clearStack() {
+  for (const o of [...stack.children]) {
+    stack.remove(o);
+    o.traverse(m => { m.geometry?.dispose(); m.material?.map?.dispose(); m.material?.dispose(); });
+  }
+}
+
+function buildStack({ labels, w, h }) {
+  clearStack();
+  const line = getComputedStyle(document.body).color;
+  const size = 1024;
+  masks(labels, state.k).forEach((rgba, i) => {
+    const m = new OffscreenCanvas(w, h);
+    m.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(state.img, 0, 0, size, size);
+    ctx.globalCompositeOperation = 'destination-in';
+    ctx.filter = 'blur(1.2px)'; // feather mask edges
+    ctx.drawImage(m, 0, 0, size, size);
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    const geo = new THREE.PlaneGeometry(1.4, 1.4);
+    const plane = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map, transparent: true, depthWrite: false, side: THREE.DoubleSide }));
+    plane.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: line, transparent: true, opacity: 0.22 })));
+    plane.userData.i = i;
+    stack.add(plane);
+  });
+  $('#count').textContent = state.k;
+}
+
+async function show() {
+  const token = ++state.token;
+  const want = state.mode;
+  if (want === 'depth' && !labelCache.has(`${state.id}|depth|${state.k}`)) {
+    buildStack(await labelsFor('color')); // instant preview while depth loads
+    status('COLOR PREVIEW');
+  }
+  try {
+    const l = await labelsFor(want);
+    if (token !== state.token) return;
+    buildStack(l);
+    status(`${want.toUpperCase()} · ${state.k} LAYERS`);
+  } catch (e) {
+    if (token !== state.token) return;
+    console.warn(e);
+    status('DEPTH UNAVAILABLE HERE · SHOWING COLOR');
+  }
+}
+
+async function open(id) {
+  const item = [...ALBUMS, ...SINGLES].find(([x]) => x === id);
+  if (!item || !info.has(id)) return close();
+  tab = ALBUMS.includes(item) ? 'albums' : 'singles';
+  Object.assign(state, { id, name: item[1], shown: 0, glide: !reduced });
+  $('#viewer').hidden = false;
+  document.body.style.overflow = 'hidden';
+  $('#title').textContent = `${item[1]} — ${info.get(id).year}`;
+  status('LOADING');
+  clearStack();
+  renderer.setClearColor(getComputedStyle(document.body).backgroundColor);
+  camera.position.copy(reduced ? ANGLE : FRONT);
+  controls.target.set(0, 0, 0);
+  resize();
+  renderer.setAnimationLoop(frame);
+  const token = ++state.token;
+  try {
+    const img = await loadImage(art(info.get(id).url, 1200));
+    if (token !== state.token) return;
+    state.img = img;
+    await show();
+  } catch {
+    if (token === state.token) status('COVER FAILED TO LOAD');
+  }
+}
+
+function close() {
+  $('#viewer').hidden = true;
+  document.body.style.overflow = '';
+  renderer.setAnimationLoop(null);
+  clearStack();
+  state.id = 0;
+  state.token++;
+}
+
+function frame() {
+  state.shown += (state.spread - state.shown) * (reduced ? 1 : 0.06);
+  const n = stack.children.length, depth = state.shown * 1.3;
+  for (const p of stack.children) p.position.z = n > 1 ? (p.userData.i / (n - 1) - 0.5) * depth : 0;
+  if (state.glide) {
+    camera.position.lerp(ANGLE, 0.035);
+    if (camera.position.distanceTo(ANGLE) < 0.01) state.glide = false;
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+controls.addEventListener('start', () => { state.glide = false; });
+
+function step(dir) {
+  const list = visible(), i = list.findIndex(([id]) => id === state.id);
+  location.hash = list[(i + dir + list.length) % list.length][0];
+}
+
+function route() {
+  const id = Number(location.hash.slice(1));
+  if (id && info.size) open(id); else if (state.id) close();
+}
+addEventListener('hashchange', route);
+
+document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
+  state.mode = b.dataset.mode;
+  document.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  if (state.img) show();
+});
+const setK = k => { state.k = Math.max(2, Math.min(8, k)); if (state.img) show(); };
+$('#less').onclick = () => setK(state.k - 1);
+$('#more').onclick = () => setK(state.k + 1);
+$('#spread').oninput = e => { state.spread = Number(e.target.value); };
+$('#close').onclick = () => { location.hash = ''; };
+$('#prev').onclick = () => step(-1);
+$('#next').onclick = () => step(1);
+addEventListener('keydown', e => {
+  if ($('#viewer').hidden || e.target.tagName === 'INPUT') return;
+  if (e.key === 'Escape') location.hash = '';
+  if (e.key === 'ArrowLeft') step(-1);
+  if (e.key === 'ArrowRight') step(1);
+});
+
+loadCatalog();
