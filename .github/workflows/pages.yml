@@ -15,7 +15,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Collect the site
         run: mkdir _site && cp index.html style.css app.js catalog.js layers.js favicon.svg llms.txt sitemap.xml robots.txt _site/
       - uses: actions/upload-pages-artifact@v3
