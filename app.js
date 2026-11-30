@@ -112,7 +112,7 @@ async function depthMap(id, src) {
   })();
   let pipe;
   try { pipe = await depthPipe; } catch (e) { depthPipe = null; throw e; }
-  status('READING DEPTH');
+  if (state.mode === 'depth') status('READING DEPTH');
   const { depth } = await pipe(src);
   const d = { data: depth.data, w: depth.width, h: depth.height };
   depthCache.set(id, d);
