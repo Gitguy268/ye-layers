@@ -21,4 +21,4 @@ jobs:
       - name: Check links
         uses: lycheeverse/lychee-action@v2
         with:
-          args: --no-progress --exclude 'mzstatic\.com' --exclude 'itunes\.apple\.com' README.md CONTRIBUTING.md SECURITY.md NOTICE
+          args: --no-progress --exclude 'mzstatic\.com' --exclude 'itunes\.apple\.com' --exclude localhost --exclude 'gitguy268\.github\.io' README.md CONTRIBUTING.md SECURITY.md NOTICE

@@ -4,7 +4,7 @@
 
 Pick a Kanye West / Ye album or single and its cover splits apart into a 3D stack of layers.
 
-[Live site](https://gitguy268.github.io/ye-layers/) · [How it works](#how-it-works) · [Install](#install) · [Tested](#tested)
+[Live site](https://gitguy268.github.io/ye-layers/) · [Vercel mirror](https://gitguy268-ye-layers.vercel.app) · [How it works](#how-it-works) · [Install](#install) · [Tested](#tested)
 
 ![MIT](https://img.shields.io/badge/license-MIT-black) ![no build step](https://img.shields.io/badge/build-none-black) ![three.js 0.187](https://img.shields.io/badge/three.js-0.187-black) ![runs in the browser](https://img.shields.io/badge/runs-in%20the%20browser-black)
 
