@@ -89,3 +89,84 @@ export function masks(labels, k) {
     return m;
   });
 }
+
+// ---------- Photo-Layer-2 peeling (port of separate.py) ----------
+// Images are planar Float32Arrays in 0..1: channel c of pixel i is at c * w * h + i.
+
+// Bilinear resize of a planar c-channel image, like torch interpolate(align_corners=False).
+export function resize(src, c, w, h, W, H) {
+  const out = new Float32Array(c * W * H), sx = w / W, sy = h / H;
+  for (let y = 0; y < H; y++) {
+    const fy = Math.min(Math.max((y + 0.5) * sy - 0.5, 0), h - 1), y0 = Math.floor(fy), y1 = Math.min(y0 + 1, h - 1), ty = fy - y0;
+    for (let x = 0; x < W; x++) {
+      const fx = Math.min(Math.max((x + 0.5) * sx - 0.5, 0), w - 1), x0 = Math.floor(fx), x1 = Math.min(x0 + 1, w - 1), tx = fx - x0;
+      for (let k = 0; k < c; k++) {
+        const o = k * w * h;
+        const top = src[o + y0 * w + x0] * (1 - tx) + src[o + y0 * w + x1] * tx;
+        const bot = src[o + y1 * w + x0] * (1 - tx) + src[o + y1 * w + x1] * tx;
+        out[k * W * H + y * W + x] = top * (1 - ty) + bot * ty;
+      }
+    }
+  }
+  return out;
+}
+
+const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+
+// RGBA bytes → planar RGB floats, and planar RGB (+ optional alpha) → RGBA bytes.
+export function toPlanar(rgba) {
+  const n = rgba.length / 4, out = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) out[c * n + i] = rgba[i * 4 + c] / 255;
+  return out;
+}
+export function toRGBA(rgb, alpha) {
+  const n = rgb.length / 3, out = new Uint8ClampedArray(4 * n);
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 3; c++) out[i * 4 + c] = Math.round(clamp01(rgb[c * n + i]) * 255);
+    out[i * 4 + 3] = alpha ? Math.round(clamp01(alpha[i]) * 255) : 255;
+  }
+  return out;
+}
+
+// One subject from the model's 224px outputs, lifted onto the full-size image `full` (W × H).
+// Returns null when separate.py would stop: too little subject, or mostly already peeled.
+export function peelStep({ rgb, logits, foreground, background, size }, full, W, H, previous) {
+  const n = size * size, matte = new Float32Array(n);
+  let strong = 0, count = 0, exposed = 0;
+  const support = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const m = matte[i] = 1 / (1 + Math.exp(-logits[i]));
+    if (m > 0.65) strong++;
+    if (m > 0.5) { support[i] = 1; count++; if (!previous || !previous[i]) exposed++; }
+  }
+  if (strong / n < 0.008) return null;
+  if (previous && exposed / Math.max(1, count) < 0.28) return null;
+  if (previous) for (let i = 0; i < n; i++) support[i] |= previous[i];
+  // Recover the inferred hidden color before lifting alpha to source size.
+  const fill = new Float32Array(3 * n), delta = new Float32Array(3 * n);
+  for (let c = 0; c < 3; c++) for (let i = 0; i < n; i++) {
+    const j = c * n + i, m = matte[i];
+    fill[j] = clamp01((background[j] - rgb[j] * (1 - m)) / Math.max(m, 0.001));
+    delta[j] = foreground[j] - rgb[j];
+  }
+  const N = W * H, alpha = resize(matte, 1, size, size, W, H);
+  const bigFill = resize(fill, 3, size, size, W, H), bigDelta = resize(delta, 3, size, size, W, H);
+  const layer = new Float32Array(3 * N), current = new Float32Array(3 * N);
+  for (let c = 0; c < 3; c++) for (let i = 0; i < N; i++) {
+    const j = c * N + i, a = alpha[i];
+    layer[j] = clamp01(full[j] + bigDelta[j]);
+    current[j] = full[j] + (bigFill[j] - full[j]) * a;
+  }
+  return { layer: toRGBA(layer, alpha), current, previous: support };
+}
+
+// Flat-backdrop artwork: one layer from graphic.onnx's full-size alpha and color, or null if empty.
+export function graphicLayer(alpha, color, plate, W, H) {
+  const N = W * H;
+  let active = 0, peak = 0;
+  for (let i = 0; i < N; i++) { if (alpha[i] > 0.08) active++; if (alpha[i] > peak) peak = alpha[i]; }
+  if (active < 3 || peak <= 0.12) return null;
+  const current = new Float32Array(3 * N);
+  for (let c = 0; c < 3; c++) current.fill(Math.round(plate[c] * 255) / 255, c * N, (c + 1) * N);
+  return { layer: toRGBA(color, alpha), current };
+}

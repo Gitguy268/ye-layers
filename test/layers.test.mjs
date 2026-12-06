@@ -27,3 +27,32 @@ assert.equal(b[0], 0); assert.equal(b[999], 4);
 const m = masks(a, 3);
 for (let i = 0; i < n; i++) assert.equal(m.reduce((s, x) => s + x[i * 4 + 3], 0), 255);
 console.log('layers tests passed');
+
+// ---------- Photo-Layer-2 peeling ----------
+const { resize, toPlanar, toRGBA, peelStep, graphicLayer } = await import('../layers.js');
+// align_corners=False: a 2x2 checker upscaled to 4x4 keeps corner values and blends the middle.
+const r = resize(Float32Array.from([0, 1, 1, 0]), 1, 2, 2, 4, 4);
+assert.equal(r[0], 0); assert.equal(r[3], 1); assert.ok(Math.abs(r[5] - 0.375) < 1e-6);
+assert.deepEqual(Array.from(resize(Float32Array.from([0.2, 0.4]), 2, 1, 1, 3, 3)).slice(0, 2).map(v => +v.toFixed(3)), [0.2, 0.2]);
+assert.deepEqual(Array.from(toRGBA(toPlanar(Uint8ClampedArray.from([10, 20, 30, 255])))), [10, 20, 30, 255]);
+
+// A 4x4 model output with a confident 2x2 subject in the middle on a 8x8 image.
+const S = 4, nS = S * S, logits = new Float32Array(nS).fill(-9);
+for (const i of [5, 6, 9, 10]) logits[i] = 9;
+const rgbS = new Float32Array(3 * nS).fill(0.5), bgS = new Float32Array(3 * nS).fill(0.2);
+const out = { rgb: rgbS, logits, foreground: rgbS, background: bgS, size: S };
+const step1 = peelStep(out, new Float32Array(3 * 64).fill(0.5), 8, 8, null);
+assert.ok(step1, 'a confident subject is peeled');
+assert.equal(step1.layer[(4 * 8 + 4) * 4 + 3], 255, 'subject is opaque in the layer');
+assert.equal(step1.layer[3], 0, 'corner is transparent');
+assert.ok(Math.abs(step1.current[4 * 8 + 4] - 0.2) < 0.01, 'hole is filled with the background guess');
+assert.equal(peelStep(out, step1.current, 8, 8, step1.previous), null, 'the same subject twice stops the loop');
+assert.equal(peelStep({ ...out, logits: new Float32Array(nS).fill(-9) }, step1.current, 8, 8, null), null, 'no subject stops');
+
+// Flat backdrop: empty alpha gives nothing, an inked alpha gives a layer on the plate color.
+const zero = new Float32Array(16);
+assert.equal(graphicLayer(zero, new Float32Array(48), [1, 1, 1], 4, 4), null);
+const ink = zero.slice(); ink.fill(1, 0, 4);
+const g = graphicLayer(ink, new Float32Array(48), [1, 0, 0], 4, 4);
+assert.equal(g.layer[3], 255); assert.equal(g.layer[16 * 4 - 1], 0); assert.equal(g.current[0], 1); assert.equal(g.current[16], 0);
+console.log('peel tests passed');
