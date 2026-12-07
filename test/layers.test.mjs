@@ -56,3 +56,24 @@ const ink = zero.slice(); ink.fill(1, 0, 4);
 const g = graphicLayer(ink, new Float32Array(48), [1, 0, 0], 4, 4);
 assert.equal(g.layer[3], 255); assert.equal(g.layer[16 * 4 - 1], 0); assert.equal(g.current[0], 1); assert.equal(g.current[16], 0);
 console.log('peel tests passed');
+
+// ---------- LaMa fill ----------
+const { fillPlan, fillInput, fillPaste, FILL } = await import('../layers.js');
+{
+  const W = 1000, H = 700, N = W * H, alpha = new Float32Array(N);
+  assert.equal(fillPlan(alpha, W, H), null, 'no subject, nothing to fill');
+  for (let y = 300; y < 400; y++) alpha.fill(1, y * W + 450, y * W + 550);
+  const cur = Float32Array.from({ length: 3 * N }, (_, i) => (i % 7) / 7);
+  const plan = fillPlan(alpha, W, H);
+  assert.deepEqual([plan.x, plan.y, plan.w, plan.h], [243, 93, 512, 512], 'same crop as separate.py');
+  const { image, mask } = fillInput(cur, plan, W, H);
+  assert.equal(image.length, 3 * FILL * FILL);
+  const holes = mask.reduce((s, v) => s + v, 0);
+  assert.ok(holes > 0 && holes < FILL * FILL / 2, 'mask covers the hole, not the crop');
+  for (let i = 0; i < mask.length; i++) if (mask[i]) assert.equal(image[i], 0, 'hole blanked');
+  const out = fillPaste(cur, new Float32Array(3 * FILL * FILL).fill(127.5), plan, W, H);
+  assert.ok(Math.abs(out[350 * W + 500] - 0.5) < 1e-6 && Math.abs(out[2 * N + 350 * W + 500] - 0.5) < 1e-6, 'hole repainted');
+  assert.equal(out[10 * W + 10], cur[10 * W + 10], 'far pixels untouched');
+  assert.equal(out[600 * W + 100], cur[600 * W + 100], 'far pixels untouched');
+}
+console.log('fill tests passed');

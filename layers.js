@@ -157,7 +157,7 @@ export function peelStep({ rgb, logits, foreground, background, size }, full, W,
     layer[j] = clamp01(full[j] + bigDelta[j]);
     current[j] = full[j] + (bigFill[j] - full[j]) * a;
   }
-  return { layer: toRGBA(layer, alpha), current, previous: support };
+  return { layer: toRGBA(layer, alpha), current, previous: support, alpha };
 }
 
 // Flat-backdrop artwork: one layer from graphic.onnx's full-size alpha and color, or null if empty.
@@ -169,4 +169,68 @@ export function graphicLayer(alpha, color, plate, W, H) {
   const current = new Float32Array(3 * N);
   for (let c = 0; c < 3; c++) current.fill(Math.round(plate[c] * 255) / 255, c * N, (c + 1) * N);
   return { layer: toRGBA(color, alpha), current };
+}
+
+// ---------- LaMa fill behind a lifted subject (port of separate.py lama_fill) ----------
+// LaMa (Carve/LaMa-ONNX lama_fp32.onnx) is fixed at 512 x 512: image 0..1, mask 1 = hole, output 0..255.
+export const FILL = 512;
+
+// Square max filter of radius r, done as a row pass and a column pass.
+function grow(src, W, H, r) {
+  const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let m = 0;
+    for (let k = Math.max(0, x - r), e = Math.min(W - 1, x + r); k <= e; k++) if (src[y * W + k] > m) m = src[y * W + k];
+    tmp[y * W + x] = m;
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let m = 0;
+    for (let k = Math.max(0, y - r), e = Math.min(H - 1, y + r); k <= e; k++) if (tmp[k * W + x] > m) m = tmp[k * W + x];
+    out[y * W + x] = m;
+  }
+  return out;
+}
+
+function cut(src, c, W, H, { x, y, w, h }) {
+  const out = new Float32Array(c * w * h);
+  for (let k = 0; k < c; k++) for (let r = 0; r < h; r++)
+    out.set(src.subarray(k * W * H + (y + r) * W + x, k * W * H + (y + r) * W + x + w), k * w * h + r * w);
+  return out;
+}
+
+// Where to repaint: alpha ramped from .3 to .7, grown by 1% of the long edge so the halo goes too,
+// and a crop of at least 512 px around it. Null when nothing is covered.
+export function fillPlan(alpha, W, H) {
+  const weight = grow(alpha.map(a => clamp01((a - 0.3) / 0.4)), W, H, Math.max(1, Math.round(0.01 * Math.max(W, H))));
+  let x0 = W, y0 = H, x1 = -1, y1 = -1;
+  for (let i = 0; i < W * H; i++) if (weight[i] > 0) {
+    const x = i % W, y = (i / W) | 0;
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  if (x1 < 0) return null;
+  const side = Math.max(FILL, Math.round(1.5 * Math.max(x1 - x0, y1 - y0)));
+  const w = Math.min(side, W), h = Math.min(side, H);
+  const x = Math.min(Math.max(0, ((x0 + x1) >> 1) - (w >> 1)), W - w);
+  const y = Math.min(Math.max(0, ((y0 + y1) >> 1) - (h >> 1)), H - h);
+  return { weight, x, y, w, h };
+}
+
+// LaMa's inputs: the crop at 512 with the hole blanked, and the hole mask.
+export function fillInput(current, plan, W, H) {
+  const { w, h } = plan, n = FILL * FILL;
+  const hole = cut(plan.weight, 1, W, H, plan).map(v => v > 0 ? 1 : 0);
+  const mask = resize(hole, 1, w, h, FILL, FILL).map(v => v > 0 ? 1 : 0);
+  const image = resize(cut(current, 3, W, H, plan), 3, w, h, FILL, FILL);
+  for (let c = 0; c < 3; c++) for (let i = 0; i < n; i++) image[c * n + i] *= 1 - mask[i];
+  return { image, mask };
+}
+
+// LaMa's 512 output back at crop size, blended into `current` by the plan's weight.
+export function fillPaste(current, output, plan, W, H) {
+  const { x, y, w, h, weight } = plan, N = W * H, filled = resize(output, 3, FILL, FILL, w, h), out = current.slice();
+  for (let c = 0; c < 3; c++) for (let r = 0; r < h; r++) for (let q = 0; q < w; q++) {
+    const i = (y + r) * W + x + q, j = c * N + i;
+    out[j] += (clamp01(filled[c * w * h + r * w + q] / 255) - out[j]) * weight[i];
+  }
+  return out;
 }
