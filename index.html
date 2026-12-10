@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>YE LAYERS</title>
-<meta name="description" content="Pick a Kanye West / Ye album or single and watch its cover split into a 3D stack of layers, by depth or by color. Runs in your browser.">
+<meta name="description" content="Pick a Kanye West / Ye album or single and watch its cover split into a 3D stack of layers, by depth, by color or with AI layers. Runs in your browser.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 <script type="importmap">
@@ -44,6 +44,8 @@
     <div class="group" role="group" aria-label="Split by">
       <button data-mode="depth" aria-pressed="true">DEPTH</button>
       <button data-mode="color" aria-pressed="false">COLOR</button>
+      <button data-mode="peel" aria-pressed="false">AI LAYERS</button>
+      <button id="fill" aria-pressed="false" hidden title="Repaint behind each AI layer with LaMa (208 MB download)">FILL</button>
     </div>
     <div class="group" role="group" aria-label="Layers">
       <span>LAYERS</span>

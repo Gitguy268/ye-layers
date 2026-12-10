@@ -21,3 +21,9 @@ transformers.js 4.3.2            Apache-2.0   https://github.com/huggingface/tra
   (brings ONNX Runtime Web)      MIT          https://onnxruntime.ai
 Depth Anything V2 Small (ONNX)   Apache-2.0   https://huggingface.co/onnx-community/depth-anything-v2-small
   original model by Yang et al.               https://github.com/DepthAnything/Depth-Anything-V2
+ONNX Runtime Web 1.31.1          MIT          https://onnxruntime.ai
+Photo-Layer-2 (ONNX)             Apache-2.0   https://huggingface.co/Lucasgitguy-co/Photo-Layer-2
+  its patch encoder holds weights from Depth Anything 3 Small by ByteDance's
+  Depth Anything team, Apache-2.0             https://huggingface.co/depth-anything/DA3-SMALL
+LaMa big-lama (ONNX, FILL only)  Apache-2.0   https://huggingface.co/Carve/LaMa-ONNX
+  original model by Suvorov et al., trained on Places2  https://github.com/advimman/lama

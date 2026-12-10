@@ -1,10 +1,15 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ALBUMS, SINGLES } from './catalog.js';
-import { colorLabels, depthLabels, masks } from './layers.js';
+import { colorLabels, depthLabels, masks, toPlanar, toRGBA, peelStep, graphicLayer, fillPlan, fillInput, fillPaste, FILL } from './layers.js';
 
 const TRANSFORMERS = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
 const MODEL = 'onnx-community/depth-anything-v2-small';
+const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
+const PEEL = 'https://huggingface.co/Lucasgitguy-co/Photo-Layer-2/resolve/ff7a5135347f8b187d703a2fe9f6570fba00dd2e/onnx/';
+// LaMa big-lama (Apache-2.0), Carve-Photos' ONNX export, pinned. 208 MB, only loaded when FILL is on.
+const LAMA = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx';
+const SIZE = 1024; // texture size of every plane
 const $ = s => document.querySelector(s);
 const art = (url, px) => url.replace(/\/\d+x\d+bb\.(jpg|png)$/, `/${px}x${px}bb.jpg`);
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -65,10 +70,11 @@ const stack = new THREE.Group();
 scene.add(stack);
 
 const FRONT = new THREE.Vector3(0, 0, 4.4), ANGLE = new THREE.Vector3(2.3, 0.85, 3.6);
-const state = { id: 0, name: '', mode: 'depth', k: 5, spread: 0.55, shown: 0, glide: false, token: 0, img: null };
+const state = { id: 0, name: '', mode: 'depth', fill: false, k: 5, spread: 0.55, shown: 0, glide: false, token: 0, img: null };
 const labelCache = new Map(); // `${id}|${mode}|${k}` → { labels, w, h }
 const depthCache = new Map(); // id → { data, w, h }
-let depthPipe = null;
+const peelCache = new Map(); // `${id}|${k}|${fill}` → [canvas]
+let depthPipe = null, peelModels = null, fillModel = null;
 
 const status = t => { $('#status').textContent = t; };
 
@@ -94,9 +100,17 @@ function loadImage(src) {
 
 function pixels(img, size) {
   const c = new OffscreenCanvas(size, size), ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, size, size);
   return ctx.getImageData(0, 0, size, size).data;
 }
+
+const toCanvas = rgba => {
+  const c = document.createElement('canvas');
+  c.width = c.height = Math.sqrt(rgba.length / 4);
+  c.getContext('2d').putImageData(new ImageData(rgba, c.width, c.height), 0, 0);
+  return c;
+};
 
 async function depthMap(id, src) {
   if (depthCache.has(id)) return depthCache.get(id);
@@ -117,6 +131,82 @@ async function depthMap(id, src) {
   const d = { data: depth.data, w: depth.width, h: depth.height };
   depthCache.set(id, d);
   return d;
+}
+
+// Photo-Layer-2 (Apache-2.0): two ONNX files, 33 MB + 60 KB, run on the wasm backend.
+async function download(url, size, label) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`model ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || size, parts = [];
+  let got = 0;
+  for (const reader = res.body.getReader(); ;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    if (state.mode === 'peel') status(`LOADING ${label} ${Math.min(99, Math.round(got / total * 100))}%`);
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
+
+async function loadPeel() {
+  const ort = await import(ORT + 'ort.wasm.min.mjs');
+  ort.env.wasm.wasmPaths = ORT;
+  // A worker keeps the page responsive during LaMa (~10 s a layer). It takes over input buffers, so arrays used again go in as copies.
+  ort.env.wasm.proxy = true;
+  const bytes = await download(PEEL + 'model.onnx', 33148856, 'AI LAYERS');
+  const [model, graphic] = await Promise.all([ort.InferenceSession.create(bytes), ort.InferenceSession.create(PEEL + 'graphic.onnx')]);
+  return { ort, model, graphic };
+}
+
+async function loadFill(ort) {
+  fillModel ??= download(LAMA, 208044816, 'FILL').then(bytes => ort.InferenceSession.create(bytes));
+  try { return await fillModel; } catch (e) { fillModel = null; throw e; }
+}
+
+// Port of separate.py: peel up to `most` subjects off the cover, back plate first.
+// With `fill`, LaMa repaints the hole each subject leaves before the next one is peeled.
+async function peelLayers(img, most, fill) {
+  peelModels ??= loadPeel();
+  let m;
+  try { m = await peelModels; } catch (e) { peelModels = null; throw e; }
+  if (state.mode === 'peel') status('PEELING');
+  const { ort, model, graphic } = m;
+  let current = toPlanar(pixels(img, SIZE)), previous = null;
+  const fronts = [];
+  for (let i = 0; i < most; i++) {
+    const small = toCanvas(toRGBA(current));
+    const rgb = toPlanar(pixels(small, 224));
+    const out = await model.run({ image: new ort.Tensor('float32', rgb.slice(), [1, 3, 224, 224]) });
+    if (out.gate.data[0] === 1) {
+      const plate = out.plate.data;
+      const g = await graphic.run({ tile: new ort.Tensor('float32', current.slice(), [1, 3, SIZE, SIZE]), plate: new ort.Tensor('float32', plate.slice(), [1, 3, 1, 1]) });
+      const flat = graphicLayer(g.alpha.data, g.color.data, plate, SIZE, SIZE);
+      if (flat) { fronts.push(flat.layer); current = flat.current; }
+      break;
+    }
+    const step = peelStep({ rgb, logits: out.logits.data, foreground: out.foreground.data, background: out.background.data, size: 224 },
+      current, SIZE, SIZE, previous);
+    if (!step) break;
+    fronts.push(step.layer);
+    ({ current, previous } = step);
+    const plan = fill && fillPlan(step.alpha, SIZE, SIZE);
+    if (plan) {
+      const lama = await loadFill(ort);
+      if (state.mode === 'peel') status('FILLING');
+      const { image, mask } = fillInput(current, plan, SIZE, SIZE);
+      const out = await lama.run({ image: new ort.Tensor('float32', image, [1, 3, FILL, FILL]), mask: new ort.Tensor('float32', mask, [1, 1, FILL, FILL]) });
+      current = fillPaste(current, out.output.data, plan, SIZE, SIZE);
+    }
+  }
+  return [toRGBA(current), ...fronts.reverse()].map(toCanvas);
+}
+
+const peelKey = () => `${state.id}|${Math.min(4, state.k - 1)}|${state.fill}`; // at most 4 subjects, so k > 5 is the same stack
+
+async function peelFor() {
+  const key = peelKey(), img = state.img;
+  if (!peelCache.has(key)) peelCache.set(key, await peelLayers(img, Math.min(4, state.k - 1), state.fill));
+  return peelCache.get(key);
 }
 
 async function labelsFor(mode) {
@@ -140,20 +230,26 @@ function clearStack() {
   }
 }
 
-function buildStack({ labels, w, h }) {
-  clearStack();
-  const line = getComputedStyle(document.body).color;
-  const size = 1024;
-  masks(labels, state.k).forEach((rgba, i) => {
+// Label masks cut out of the cover → one canvas per layer.
+function maskCanvases({ labels, w, h }) {
+  return masks(labels, state.k).map(rgba => {
     const m = new OffscreenCanvas(w, h);
     m.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
     const c = document.createElement('canvas');
-    c.width = c.height = size;
+    c.width = c.height = SIZE;
     const ctx = c.getContext('2d');
-    ctx.drawImage(state.img, 0, 0, size, size);
+    ctx.drawImage(state.img, 0, 0, SIZE, SIZE);
     ctx.globalCompositeOperation = 'destination-in';
     ctx.filter = 'blur(1.2px)'; // feather mask edges
-    ctx.drawImage(m, 0, 0, size, size);
+    ctx.drawImage(m, 0, 0, SIZE, SIZE);
+    return c;
+  });
+}
+
+function buildStack(canvases) {
+  clearStack();
+  const line = getComputedStyle(document.body).color;
+  canvases.forEach((c, i) => {
     const map = new THREE.CanvasTexture(c);
     map.colorSpace = THREE.SRGBColorSpace;
     map.anisotropy = renderer.capabilities.getMaxAnisotropy();
@@ -163,25 +259,27 @@ function buildStack({ labels, w, h }) {
     plane.userData.i = i;
     stack.add(plane);
   });
-  $('#count').textContent = state.k;
+  $('#count').textContent = canvases.length;
 }
 
 async function show() {
   const token = ++state.token;
   const want = state.mode;
-  if (want === 'depth' && !labelCache.has(`${state.id}|depth|${state.k}`)) {
-    buildStack(await labelsFor('color')); // instant preview while depth loads
+  const name = want === 'peel' ? (state.fill ? 'AI LAYERS + FILL' : 'AI LAYERS') : want.toUpperCase();
+  const ready = want === 'peel' ? peelCache.has(peelKey()) : labelCache.has(`${state.id}|${want}|${state.k}`);
+  if (want !== 'color' && !ready) {
+    buildStack(maskCanvases(await labelsFor('color'))); // instant preview while the model works
     status('COLOR PREVIEW');
   }
   try {
-    const l = await labelsFor(want);
+    const canvases = want === 'peel' ? await peelFor() : maskCanvases(await labelsFor(want));
     if (token !== state.token) return;
-    buildStack(l);
-    status(`${want.toUpperCase()} · ${state.k} LAYERS`);
+    buildStack(canvases);
+    status(`${name} · ${canvases.length} LAYERS`);
   } catch (e) {
     if (token !== state.token) return;
     console.warn(e);
-    status('DEPTH UNAVAILABLE HERE · SHOWING COLOR');
+    status(`${name} UNAVAILABLE HERE · SHOWING COLOR`);
   }
 }
 
@@ -247,8 +345,14 @@ addEventListener('hashchange', route);
 document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
   state.mode = b.dataset.mode;
   document.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', x === b));
+  $('#fill').hidden = state.mode !== 'peel';
   if (state.img) show();
 });
+$('#fill').onclick = () => {
+  state.fill = !state.fill;
+  $('#fill').setAttribute('aria-pressed', state.fill);
+  if (state.img) show();
+};
 const setK = k => { state.k = Math.max(2, Math.min(8, k)); if (state.img) show(); };
 $('#less').onclick = () => setK(state.k - 1);
 $('#more').onclick = () => setK(state.k + 1);
