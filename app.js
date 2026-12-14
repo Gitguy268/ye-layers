@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ALBUMS, SINGLES } from './catalog.js';
-import { colorLabels, depthLabels, masks, toPlanar, toRGBA, peelStep, graphicLayer, fillPlan, fillInput, fillPaste, FILL } from './layers.js';
+import { colorLabels, depthLabels, masks, toPlanar, toRGBA, decompose, keepPass, TILE, fillPlan, fillInput, fillPaste, FILL } from './layers.js';
 
 const TRANSFORMERS = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
 const MODEL = 'onnx-community/depth-anything-v2-small';
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const PEEL = 'https://huggingface.co/Lucasgitguy-co/Photo-Layer-2/resolve/ff7a5135347f8b187d703a2fe9f6570fba00dd2e/onnx/';
+// Photo-Layer-3-TileRefine (Apache-2.0): Photo-Layer-2 above is its frozen guide, this adds the 512 px edge refiner.
+const REFINE = new URL('./models/photo-layer-3-tile.onnx', import.meta.url).href;
 // LaMa big-lama (Apache-2.0), Carve-Photos' ONNX export, pinned. 208 MB, only loaded when FILL is on.
 const LAMA = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx';
 const SIZE = 1024; // texture size of every plane
@@ -133,7 +135,7 @@ async function depthMap(id, src) {
   return d;
 }
 
-// Photo-Layer-2 (Apache-2.0): two ONNX files, 33 MB + 60 KB, run on the wasm backend.
+// Model files are fetched with progress; Photo-Layer-2 is 33 MB.
 async function download(url, size, label) {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`model ${res.status}`);
@@ -154,8 +156,8 @@ async function loadPeel() {
   // A worker keeps the page responsive during LaMa (~10 s a layer). It takes over input buffers, so arrays used again go in as copies.
   ort.env.wasm.proxy = true;
   const bytes = await download(PEEL + 'model.onnx', 33148856, 'AI LAYERS');
-  const [model, graphic] = await Promise.all([ort.InferenceSession.create(bytes), ort.InferenceSession.create(PEEL + 'graphic.onnx')]);
-  return { ort, model, graphic };
+  const [model, graphic, tile] = await Promise.all([bytes, PEEL + 'graphic.onnx', REFINE].map(m => ort.InferenceSession.create(m)));
+  return { ort, model, graphic, tile };
 }
 
 async function loadFill(ort) {
@@ -163,38 +165,46 @@ async function loadFill(ort) {
   try { return await fillModel; } catch (e) { fillModel = null; throw e; }
 }
 
-// Port of separate.py: peel up to `most` subjects off the cover, back plate first.
+// Photo-Layer-3's separate.py: peel up to `most` subjects off the cover, back plate first.
 // With `fill`, LaMa repaints the hole each subject leaves before the next one is peeled.
 async function peelLayers(img, most, fill) {
   peelModels ??= loadPeel();
   let m;
   try { m = await peelModels; } catch (e) { peelModels = null; throw e; }
   if (state.mode === 'peel') status('PEELING');
-  const { ort, model, graphic } = m;
+  const { ort, model, graphic, tile } = m;
+  const tensor = (data, dims) => new ort.Tensor('float32', data, dims);
+  const parts = {
+    // shortcut: the canvas downscale stands in for cv2 INTER_AREA, so the 224 px guide differs slightly from the CLI's.
+    async coarse(rgb) {
+      const small = toPlanar(pixels(toCanvas(toRGBA(rgb)), 224));
+      const out = await model.run({ image: tensor(small.slice(), [1, 3, 224, 224]) });
+      return { rgb: small, alpha: out.logits.data.map(z => 1 / (1 + Math.exp(-z))), bg: out.background.data, w: 224, h: 224 };
+    },
+    async patch(x) {
+      const out = await tile.run({ features: tensor(x, [1, 16, TILE, TILE]) });
+      return { alpha: out.alpha.data, fill: out.fill.data };
+    },
+    async graphic(rgb, color) {
+      return (await graphic.run({ tile: tensor(rgb.slice(), [1, 3, SIZE, SIZE]), plate: tensor(Float32Array.from(color), [1, 3, 1, 1]) })).alpha.data;
+    },
+    progress: (i, n) => { if (state.mode === 'peel') status(`REFINING ${i}/${n}`); },
+  };
   let current = toPlanar(pixels(img, SIZE)), previous = null;
   const fronts = [];
   for (let i = 0; i < most; i++) {
-    const small = toCanvas(toRGBA(current));
-    const rgb = toPlanar(pixels(small, 224));
-    const out = await model.run({ image: new ort.Tensor('float32', rgb.slice(), [1, 3, 224, 224]) });
-    if (out.gate.data[0] === 1) {
-      const plate = out.plate.data;
-      const g = await graphic.run({ tile: new ort.Tensor('float32', current.slice(), [1, 3, SIZE, SIZE]), plate: new ort.Tensor('float32', plate.slice(), [1, 3, 1, 1]) });
-      const flat = graphicLayer(g.alpha.data, g.color.data, plate, SIZE, SIZE);
-      if (flat) { fronts.push(flat.layer); current = flat.current; }
-      break;
-    }
-    const step = peelStep({ rgb, logits: out.logits.data, foreground: out.foreground.data, background: out.background.data, size: 224 },
-      current, SIZE, SIZE, previous);
-    if (!step) break;
-    fronts.push(step.layer);
-    ({ current, previous } = step);
-    const plan = fill && fillPlan(step.alpha, SIZE, SIZE);
+    const { alpha, fg, bg, flat } = await decompose(current, SIZE, SIZE, parts);
+    previous = keepPass(alpha, flat, previous);
+    if (!previous) break;
+    fronts.push(toRGBA(fg, alpha));
+    current = toPlanar(toRGBA(bg)); // the CLI saves each plate as 8-bit before the next pass
+    if (flat) break;
+    const plan = fill && fillPlan(alpha, SIZE, SIZE);
     if (plan) {
       const lama = await loadFill(ort);
       if (state.mode === 'peel') status('FILLING');
       const { image, mask } = fillInput(current, plan, SIZE, SIZE);
-      const out = await lama.run({ image: new ort.Tensor('float32', image, [1, 3, FILL, FILL]), mask: new ort.Tensor('float32', mask, [1, 1, FILL, FILL]) });
+      const out = await lama.run({ image: tensor(image, [1, 3, FILL, FILL]), mask: tensor(mask, [1, 1, FILL, FILL]) });
       current = fillPaste(current, out.output.data, plan, SIZE, SIZE);
     }
   }

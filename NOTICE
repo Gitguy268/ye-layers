@@ -27,3 +27,10 @@ Photo-Layer-2 (ONNX)             Apache-2.0   https://huggingface.co/Lucasgitguy
   Depth Anything team, Apache-2.0             https://huggingface.co/depth-anything/DA3-SMALL
 LaMa big-lama (ONNX, FILL only)  Apache-2.0   https://huggingface.co/Carve/LaMa-ONNX
   original model by Suvorov et al., trained on Places2  https://github.com/advimman/lama
+
+Bundled in models/
+-----------------
+photo-layer-3-tile.onnx          Apache-2.0   https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine
+  the TileRefiner (tile.* tensors) of Photo-Layer-3-TileRefine at revision
+  c264286cb2901101397aa37814aaa680e1630a9d, exported by models/export_tile.py.
+  Licence: models/LICENSE-Apache-2.0. The model's own notice: models/NOTICE-Photo-Layer-3

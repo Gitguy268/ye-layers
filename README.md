@@ -20,7 +20,7 @@ The covers in these screenshots are an original test picture. The real site show
 - Click a cover: it opens flat, then pulls apart into layers while the camera turns to a three-quarter view. Drag to orbit, scroll to zoom.
 - DEPTH splits by distance from the camera, using Depth Anything V2 Small running in your browser (WebGPU, or WebAssembly as a fallback). The model is 25 to 50 MB depending on the backend and downloads once. A color split shows in the meantime.
 - COLOR splits by color like a screen print (k-means in Lab space). It is instant.
-- AI LAYERS lifts subjects off the cover one at a time with [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) and fills in the background behind them, so each layer is a whole picture instead of a cut-out. It runs in your browser on WebAssembly, downloads 33 MB once, and stops when there is no new subject (up to 4 subjects plus the background). Covers with a flat backdrop come out as one artwork layer on that color.
+- AI LAYERS lifts subjects off the cover one at a time with [Photo-Layer-3-TileRefine](https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine): [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) finds each subject and a small refiner redraws its edges at full size, so hair, strands and lettering keep their gaps. It fills in the background behind them, so each layer is a whole picture instead of a cut-out. It runs in your browser on WebAssembly, downloads 34 MB once, and stops when there is no new subject (up to 4 subjects plus the background). Covers with a flat backdrop come out as one artwork layer on that color.
 - FILL appears next to AI LAYERS. Turn it on and [LaMa](https://github.com/advimman/lama) repaints the hole behind each lifted subject, so the layers behind are sharper than the model's own 224 px fill. It downloads 208 MB the first time a subject is lifted and takes about 10 s per layer in a background worker.
 - 2 to 8 layers, a spread slider, arrow keys to step through covers, Esc to close. Each cover has its own link (`#<itunes id>`).
 - Follows the system light or dark setting, works on phones, and does not animate when reduced motion is on.
@@ -35,7 +35,7 @@ The covers in these screenshots are an original test picture. The real site show
 1. The cover is drawn to a canvas and read back as pixels. Apple's CDN sends `Access-Control-Allow-Origin: *`, so that is allowed.
 2. COLOR: k-means++ with a fixed seed, so a cover always splits the same way. The largest cluster becomes the back layer.
 3. DEPTH: the depth map is cut into bands of equal area, so every layer gets about the same number of pixels. The farthest band is at the back.
-4. AI LAYERS follows the model's own `separate.py`. The cover goes into the model at 224 px. The subject matte and the guessed hidden colors are scaled back to 1024 px. The subject becomes a layer and the hole is filled. This repeats until less than 0.8% of the picture is subject, or until a new matte is mostly area that is already peeled. If the model reports a flat backdrop, its full-size artwork matte (`graphic.onnx`) gives one layer instead. With FILL on, each hole also goes to LaMa: a crop of at least 512 px around the matte, grown by 1% so the halo goes too, then blended back in. This is the same step as `separate.py --fill lama` in Photo-Layer-2.
+4. AI LAYERS follows Photo-Layer-3's `separate.py` and `tiles.py`. The cover goes into Photo-Layer-2 at 224 px. Its matte and guessed hidden colors are scaled to 1024 px. The refiner (`models/photo-layer-3-tile.onnx`, 0.8 MB) then runs on 512 px windows that touch the uncertain edge, up to 9 per pass, and the hole is filled from nearby visible color and texture. The subject becomes a layer. This repeats until less than 0.8% of the picture is subject, or until a new matte is mostly area that is already peeled. If the cover's edge is one flat color, its full-size artwork matte (`graphic.onnx`) gives one layer instead. With FILL on, each hole also goes to LaMa: a crop of at least 512 px around the matte, grown by 1% so the halo goes too, then blended back in. This is the same step as `separate.py --fill lama` in Photo-Layer-2.
 5. COLOR and DEPTH layers are the full cover with a mask applied, the mask edge blurred by about a pixel, on a plane in three.js with a hairline frame.
 
 All pixel code is in `layers.js`, with tests in `test/layers.test.mjs`.
@@ -71,9 +71,12 @@ Run the tests with `node test/layers.test.mjs`.
 | Chromium 1440×900: grid shows 16 albums and 18 singles | yes |
 | DEPTH on WebGPU, two covers and the test picture | 5 layers each, no console errors |
 | COLOR | 5 layers, instant |
-| AI LAYERS, headless Chromium, test picture | 2 layers (circle and box lifted, background filled) in 4 s, no page errors |
 | Photo-Layer-2 ONNX against PyTorch | largest difference 5e-5 |
-| AI LAYERS + FILL, headless Chromium, test photo | 2 layers in 23 s including the 208 MB download, FILLING status shown while it runs, no page errors |
+| Photo-Layer-3 refiner ONNX against PyTorch | largest difference 1e-6 |
+| AI LAYERS port against Photo-Layer-3's `tiles.decompose` (same 224 px guide, stand-in refiner, 600×400 photo and a flat picture) | mean difference 1e-7, largest 2e-3 on one near-opaque pixel |
+| AI LAYERS with Photo-Layer-3, headless Brave, the model's strand and lettering examples | 2 layers each in 17 s and 15 s (9 + 8 and 9 + 4 refiner windows), no page errors; the back plate no longer keeps a ghost of the subject |
+| AI LAYERS + FILL with Photo-Layer-3, strand example | 2 layers in 36 s including the LaMa download, no page errors |
+| AI LAYERS on a flat test picture | 2 layers in 7 s, refiner not run |
 | AI LAYERS + FILL on a flat test picture | 2 layers in 1 s, LaMa not downloaded |
 | Phone 390×844 | two columns, no sideways scroll, viewer fits |
 | Esc, arrow keys, links per cover | work |
@@ -82,7 +85,7 @@ Not tested: Safari, Firefox, the WebAssembly fallback for depth on a machine wit
 
 ## Credits
 
-[three.js](https://github.com/mrdoob/three.js) (MIT), [transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) and [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (Apache-2.0), [ONNX Runtime Web](https://onnxruntime.ai) (MIT) and [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) (Apache-2.0, with parts of Depth Anything 3 Small) and [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (Apache-2.0). Details in [NOTICE](NOTICE).
+[three.js](https://github.com/mrdoob/three.js) (MIT), [transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) and [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (Apache-2.0), [ONNX Runtime Web](https://onnxruntime.ai) (MIT) and [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) (Apache-2.0, with parts of Depth Anything 3 Small), [Photo-Layer-3-TileRefine](https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine) (Apache-2.0, refiner bundled in `models/`) and [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (Apache-2.0). Details in [NOTICE](NOTICE).
 
 ## License
 

@@ -28,33 +28,62 @@ const m = masks(a, 3);
 for (let i = 0; i < n; i++) assert.equal(m.reduce((s, x) => s + x[i * 4 + 3], 0), 255);
 console.log('layers tests passed');
 
-// ---------- Photo-Layer-2 peeling ----------
-const { resize, toPlanar, toRGBA, peelStep, graphicLayer } = await import('../layers.js');
+// ---------- Photo-Layer-3 AI LAYERS ----------
+const { resize, toPlanar, toRGBA, blur, windows, keepPass, decompose } = await import('../layers.js');
 // align_corners=False: a 2x2 checker upscaled to 4x4 keeps corner values and blends the middle.
 const r = resize(Float32Array.from([0, 1, 1, 0]), 1, 2, 2, 4, 4);
 assert.equal(r[0], 0); assert.equal(r[3], 1); assert.ok(Math.abs(r[5] - 0.375) < 1e-6);
 assert.deepEqual(Array.from(resize(Float32Array.from([0.2, 0.4]), 2, 1, 1, 3, 3)).slice(0, 2).map(v => +v.toFixed(3)), [0.2, 0.2]);
 assert.deepEqual(Array.from(toRGBA(toPlanar(Uint8ClampedArray.from([10, 20, 30, 255])))), [10, 20, 30, 255]);
 
-// A 4x4 model output with a confident 2x2 subject in the middle on a 8x8 image.
-const S = 4, nS = S * S, logits = new Float32Array(nS).fill(-9);
-for (const i of [5, 6, 9, 10]) logits[i] = 9;
-const rgbS = new Float32Array(3 * nS).fill(0.5), bgS = new Float32Array(3 * nS).fill(0.2);
-const out = { rgb: rgbS, logits, foreground: rgbS, background: bgS, size: S };
-const step1 = peelStep(out, new Float32Array(3 * 64).fill(0.5), 8, 8, null);
-assert.ok(step1, 'a confident subject is peeled');
-assert.equal(step1.layer[(4 * 8 + 4) * 4 + 3], 255, 'subject is opaque in the layer');
-assert.equal(step1.layer[3], 0, 'corner is transparent');
-assert.ok(Math.abs(step1.current[4 * 8 + 4] - 0.2) < 0.01, 'hole is filled with the background guess');
-assert.equal(peelStep(out, step1.current, 8, 8, step1.previous), null, 'the same subject twice stops the loop');
-assert.equal(peelStep({ ...out, logits: new Float32Array(nS).fill(-9) }, step1.current, 8, 8, null), null, 'no subject stops');
+// Windows at 1024 px: three per axis, the last one clipped to 320 px, cores tile the axis exactly.
+assert.deepEqual(windows(1024, 80), [[0, 0, 432], [352, 432, 784], [704, 784, 1024]]);
+assert.deepEqual(windows(400, 80), [[0, 0, 400]]);
 
-// Flat backdrop: empty alpha gives nothing, an inked alpha gives a layer on the plate color.
-const zero = new Float32Array(16);
-assert.equal(graphicLayer(zero, new Float32Array(48), [1, 1, 1], 4, 4), null);
-const ink = zero.slice(); ink.fill(1, 0, 4);
-const g = graphicLayer(ink, new Float32Array(48), [1, 0, 0], 4, 4);
-assert.equal(g.layer[3], 255); assert.equal(g.layer[16 * 4 - 1], 0); assert.equal(g.current[0], 1); assert.equal(g.current[16], 0);
+// cv2.blur mirrors without repeating the edge: a 3-wide mean of [1, 0, 0] is [1/3, 1/3, 0].
+assert.deepEqual(Array.from(blur(Float32Array.from([1, 0, 0]), 1, 3, 1, 3)).map(v => +v.toFixed(4)), [0.3333, 0.3333, 0]);
+
+// Stop rules: no subject stops, a new subject grows the support, the same subject twice stops.
+const blob = new Float32Array(100); blob.fill(1, 40, 60);
+assert.equal(keepPass(new Float32Array(100), false, null), null);
+const first = keepPass(blob, false, null);
+assert.equal(first.reduce((s, v) => s + v, 0), 20);
+assert.equal(keepPass(blob, false, first), null, 'the same subject twice stops the loop');
+assert.equal(keepPass(Float32Array.from({ length: 100 }, (_, i) => i < 2 ? 1 : 0), true, null), null, 'a flat pass needs 3 inked pixels');
+
+// decompose with stand-in models: every pixel must recompose to the input, alpha * fg + (1 - alpha) * bg.
+const recomposes = ({ alpha, fg, bg }, rgb, N) => {
+  let worst = 0;
+  for (let c = 0; c < 3; c++) for (let i = 0; i < N; i++) worst = Math.max(worst, Math.abs(alpha[i] * fg[c * N + i] + (1 - alpha[i]) * bg[c * N + i] - rgb[c * N + i]));
+  return worst;
+};
+const W = 64, N = W * W, photo = new Float32Array(3 * N), flatImg = new Float32Array(3 * N).fill(0.9);
+for (let i = 0; i < N; i++) {
+  const x = i % W, y = (i / W) | 0, inside = (x - 32) ** 2 + (y - 32) ** 2 < 200;
+  for (let c = 0; c < 3; c++) photo[c * N + i] = inside ? [0.9, 0.2, 0.1][c] : 0.2 + 0.5 * x / W + 0.1 * c;
+  if (x > 20 && x < 40 && y > 20 && y < 40) for (let c = 0; c < 3; c++) flatImg[c * N + i] = 0.1;
+}
+let patches = 0;
+const stubs = {
+  async coarse(rgb) {
+    const s = 16, n = s * s, small = resize(rgb, 3, W, W, s, s), alpha = new Float32Array(n), bg = new Float32Array(3 * n).fill(0.4);
+    for (let i = 0; i < n; i++) alpha[i] = small[i] > 0.8 ? 0.95 : 0.05;
+    return { rgb: small, alpha, bg, w: s, h: s };
+  },
+  async patch(x) {
+    patches++;
+    const T = 512 * 512;
+    return { alpha: x.slice(0, T).map(v => 1 / (1 + Math.exp(-4 * v))), fill: x.slice(7 * T, 10 * T) };
+  },
+  async graphic(rgb, color) { return Float32Array.from({ length: N }, (_, i) => Math.abs(rgb[i] - color[0]) > 0.1 ? 1 : 0); },
+};
+const p = await decompose(photo, W, W, stubs);
+assert.equal(p.flat, false); assert.equal(patches, 1, 'one padded window for a small image');
+assert.ok(p.alpha[32 * W + 32] > 0.8 && p.alpha[2 * W + 2] < 0.2, 'subject in, corner out');
+assert.ok(recomposes(p, photo, N) < 2e-3, 'photo layers recompose to the input');
+const f = await decompose(flatImg, W, W, stubs);
+assert.equal(f.flat, true); assert.equal(patches, 1, 'a flat backdrop skips the refiner');
+assert.ok(recomposes(f, flatImg, N) < 2e-3, 'flat layers recompose to the input');
 console.log('peel tests passed');
 
 // ---------- LaMa fill ----------
