@@ -34,3 +34,8 @@ photo-layer-3-tile.onnx          Apache-2.0   https://huggingface.co/Lucasgitguy
   the TileRefiner (tile.* tensors) of Photo-Layer-3-TileRefine at revision
   c264286cb2901101397aa37814aaa680e1630a9d, exported by models/export_tile.py.
   Licence: models/LICENSE-Apache-2.0. The model's own notice: models/NOTICE-Photo-Layer-3
+lvw-coversr-x4-fp16.onnx         BSD-3-Clause https://huggingface.co/Lucasgitguy-co/LvW-CoverSR
+  the fp16 ONNX file of LvW-CoverSR at revision e10a56030001779e74e683bbb3b4c4130050b4be. Its
+  weights start from and were distilled from Real-ESRGAN's realesr-general-x4v3
+  (https://github.com/xinntao/Real-ESRGAN), Copyright (c) 2021 Xintao Wang.
+  Licence: models/LICENSE-BSD-3-Clause-LvW-CoverSR
