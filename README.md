@@ -22,6 +22,7 @@ The covers in these screenshots are an original test picture. The real site show
 - COLOR splits by color like a screen print (k-means in Lab space). It is instant.
 - AI LAYERS lifts subjects off the cover one at a time with [Photo-Layer-3-TileRefine](https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine): [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) finds each subject and a small refiner redraws its edges at full size, so hair, strands and lettering keep their gaps. It fills in the background behind them, so each layer is a whole picture instead of a cut-out. It runs in your browser on WebAssembly, downloads 34 MB once, and stops when there is no new subject (up to 4 subjects plus the background). Covers with a flat backdrop come out as one artwork layer on that color.
 - FILL appears next to AI LAYERS. Turn it on and [LaMa](https://github.com/advimman/lama) repaints the hole behind each lifted subject, so the layers behind are sharper than the model's own 224 px fill. It downloads 208 MB the first time a subject is lifted and takes about 10 s per layer in a background worker.
+- UPSCALE redraws the cover before it is split: it is shrunk to 300 px and grown back to 1200 px by [LvW-CoverSR](https://huggingface.co/Lucasgitguy-co/LvW-CoverSR), a 1.1 MB model in `models/`, so JPEG blocks and noise in the cover do not turn into ragged layer edges. It is off by default and takes under a second on WebGPU (WebAssembly is the fallback). It works with DEPTH, COLOR and AI LAYERS.
 - 2 to 8 layers, a spread slider, arrow keys to step through covers, Esc to close. Each cover has its own link (`#<itunes id>`).
 - Follows the system light or dark setting, works on phones, and does not animate when reduced motion is on.
 
@@ -32,7 +33,7 @@ The covers in these screenshots are an original test picture. The real site show
 <details>
 <summary>The split</summary>
 
-1. The cover is drawn to a canvas and read back as pixels. Apple's CDN sends `Access-Control-Allow-Origin: *`, so that is allowed.
+1. The cover is drawn to a canvas and read back as pixels. Apple's CDN sends `Access-Control-Allow-Origin: *`, so that is allowed. With UPSCALE on, that canvas is first scaled to 300 px and run through `models/lvw-coversr-x4-fp16.onnx` (onnxruntime-web, WebGPU or WebAssembly), and the 1200 px result is what the next steps split.
 2. COLOR: k-means++ with a fixed seed, so a cover always splits the same way. The largest cluster becomes the back layer.
 3. DEPTH: the depth map is cut into bands of equal area, so every layer gets about the same number of pixels. The farthest band is at the back.
 4. AI LAYERS follows Photo-Layer-3's `separate.py` and `tiles.py`. The cover goes into Photo-Layer-2 at 224 px. Its matte and guessed hidden colors are scaled to 1024 px. The refiner (`models/photo-layer-3-tile.onnx`, 0.8 MB) then runs on 512 px windows that touch the uncertain edge, up to 9 per pass, and the hole is filled from nearby visible color and texture. The subject becomes a layer. This repeats until less than 0.8% of the picture is subject, or until a new matte is mostly area that is already peeled. If the cover's edge is one flat color, its full-size artwork matte (`graphic.onnx`) gives one layer instead. With FILL on, each hole also goes to LaMa: a crop of at least 512 px around the matte, grown by 1% so the halo goes too, then blended back in. This is the same step as `separate.py --fill lama` in Photo-Layer-2.
@@ -78,14 +79,15 @@ Run the tests with `node test/layers.test.mjs`.
 | AI LAYERS + FILL with Photo-Layer-3, strand example | 2 layers in 36 s including the LaMa download, no page errors |
 | AI LAYERS on a flat test picture | 2 layers in 7 s, refiner not run |
 | AI LAYERS + FILL on a flat test picture | 2 layers in 1 s, LaMa not downloaded |
+| UPSCALE on a synthetic test cover, Playwright Chromium WebGPU | COLOR 5 layers in 0.7 to 0.9 s, DEPTH 5 layers in 2.3 to 3.2 s, AI LAYERS 2 layers in 5.2 s, turns off cleanly, no console errors |
 | Phone 390×844 | two columns, no sideways scroll, viewer fits |
 | Esc, arrow keys, links per cover | work |
 
-Not tested: Safari, Firefox, the WebAssembly fallback for depth on a machine without WebGPU, and real phones.
+Not tested: UPSCALE on the WebAssembly fallback, Safari, Firefox, the WebAssembly fallback for depth on a machine without WebGPU, and real phones.
 
 ## Credits
 
-[three.js](https://github.com/mrdoob/three.js) (MIT), [transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) and [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (Apache-2.0), [ONNX Runtime Web](https://onnxruntime.ai) (MIT) and [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) (Apache-2.0, with parts of Depth Anything 3 Small), [Photo-Layer-3-TileRefine](https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine) (Apache-2.0, refiner bundled in `models/`) and [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (Apache-2.0). Details in [NOTICE](NOTICE).
+[three.js](https://github.com/mrdoob/three.js) (MIT), [transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) and [Depth Anything V2 Small](https://huggingface.co/onnx-community/depth-anything-v2-small) (Apache-2.0), [ONNX Runtime Web](https://onnxruntime.ai) (MIT) and [Photo-Layer-2](https://huggingface.co/Lucasgitguy-co/Photo-Layer-2) (Apache-2.0, with parts of Depth Anything 3 Small), [Photo-Layer-3-TileRefine](https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine) (Apache-2.0, refiner bundled in `models/`), [LvW-CoverSR](https://huggingface.co/Lucasgitguy-co/LvW-CoverSR) (BSD-3-Clause, bundled in `models/`) and [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (Apache-2.0). Details in [NOTICE](NOTICE).
 
 ## License
 

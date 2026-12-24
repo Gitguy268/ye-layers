@@ -11,6 +11,8 @@ const PEEL = 'https://huggingface.co/Lucasgitguy-co/Photo-Layer-2/resolve/ff7a51
 const REFINE = new URL('./models/photo-layer-3-tile.onnx', import.meta.url).href;
 // LaMa big-lama (Apache-2.0), Carve-Photos' ONNX export, pinned. 208 MB, only loaded when FILL is on.
 const LAMA = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx';
+// LvW-CoverSR (BSD-3-Clause, from Real-ESRGAN): UPSCALE redraws the cover from 300 px at 1200 px before the split.
+const COVERSR = new URL('./models/lvw-coversr-x4-fp16.onnx', import.meta.url).href;
 const SIZE = 1024; // texture size of every plane
 const $ = s => document.querySelector(s);
 const art = (url, px) => url.replace(/\/\d+x\d+bb\.(jpg|png)$/, `/${px}x${px}bb.jpg`);
@@ -72,11 +74,13 @@ const stack = new THREE.Group();
 scene.add(stack);
 
 const FRONT = new THREE.Vector3(0, 0, 4.4), ANGLE = new THREE.Vector3(2.3, 0.85, 3.6);
-const state = { id: 0, name: '', mode: 'depth', fill: false, k: 5, spread: 0.55, shown: 0, glide: false, token: 0, img: null };
-const labelCache = new Map(); // `${id}|${mode}|${k}` → { labels, w, h }
-const depthCache = new Map(); // id → { data, w, h }
-const peelCache = new Map(); // `${id}|${k}|${fill}` → [canvas]
-let depthPipe = null, peelModels = null, fillModel = null;
+const state = { id: 0, name: '', mode: 'depth', fill: false, upscale: false, k: 5, spread: 0.55, shown: 0, glide: false, token: 0, img: null, cover: null };
+const labelCache = new Map(); // `${src}|${mode}|${k}` → { labels, w, h }
+const depthCache = new Map(); // src → { data, w, h }
+const peelCache = new Map(); // `${src}|${k}|${fill}` → [canvas]
+const upCache = new Map(); // id → upscaled canvas
+let depthPipe = null, peelModels = null, fillModel = null, coverSR = null;
+const src = () => `${state.id}${state.upscale ? 'u' : ''}`; // cache key of the picture being split
 
 const status = t => { $('#status').textContent = t; };
 
@@ -114,7 +118,7 @@ const toCanvas = rgba => {
   return c;
 };
 
-async function depthMap(id, src) {
+async function depthMap(id, input) {
   if (depthCache.has(id)) return depthCache.get(id);
   depthPipe ??= (async () => {
     const { pipeline } = await import(TRANSFORMERS);
@@ -129,7 +133,7 @@ async function depthMap(id, src) {
   let pipe;
   try { pipe = await depthPipe; } catch (e) { depthPipe = null; throw e; }
   if (state.mode === 'depth') status('READING DEPTH');
-  const { depth } = await pipe(src);
+  const { depth } = await pipe(input);
   const d = { data: depth.data, w: depth.width, h: depth.height };
   depthCache.set(id, d);
   return d;
@@ -163,6 +167,28 @@ async function loadPeel() {
 async function loadFill(ort) {
   fillModel ??= download(LAMA, 208044816, 'FILL').then(bytes => ort.InferenceSession.create(bytes));
   try { return await fillModel; } catch (e) { fillModel = null; throw e; }
+}
+
+// UPSCALE: the cover drawn at 300 px goes through LvW-CoverSR and comes back at 1200 px with JPEG blocks and
+// noise gone, so COLOR finds cleaner flat areas. WebGPU when there is one, else WebAssembly.
+async function upscaled(img) {
+  if (upCache.has(state.id)) return upCache.get(state.id);
+  coverSR ??= (async () => {
+    const ort = await import(ORT + 'ort.webgpu.min.mjs');
+    ort.env.wasm.wasmPaths = ORT;
+    return { ort, s: await ort.InferenceSession.create(COVERSR, { executionProviders: navigator.gpu ? ['webgpu', 'wasm'] : ['wasm'] }) };
+  })();
+  let m;
+  try { m = await coverSR; } catch (e) { coverSR = null; throw e; }
+  const n = 300, input = toPlanar(pixels(img, n));
+  const { output } = await m.s.run({ input: new m.ort.Tensor('float32', input, [1, 3, n, n]) });
+  const out = toCanvas(toRGBA(output.data));
+  upCache.set(state.id, out);
+  return out;
+}
+
+async function setSource() {
+  state.img = state.upscale ? await upscaled(state.cover) : state.cover;
 }
 
 // Photo-Layer-3's separate.py: peel up to `most` subjects off the cover, back plate first.
@@ -211,7 +237,7 @@ async function peelLayers(img, most, fill) {
   return [toRGBA(current), ...fronts.reverse()].map(toCanvas);
 }
 
-const peelKey = () => `${state.id}|${Math.min(4, state.k - 1)}|${state.fill}`; // at most 4 subjects, so k > 5 is the same stack
+const peelKey = () => `${src()}|${Math.min(4, state.k - 1)}|${state.fill}`; // at most 4 subjects, so k > 5 is the same stack
 
 async function peelFor() {
   const key = peelKey(), img = state.img;
@@ -220,13 +246,13 @@ async function peelFor() {
 }
 
 async function labelsFor(mode) {
-  const key = `${state.id}|${mode}|${state.k}`;
+  const key = `${src()}|${mode}|${state.k}`;
   if (labelCache.has(key)) return labelCache.get(key);
   let out;
   if (mode === 'color') {
     out = { labels: colorLabels(pixels(state.img, 384), state.k), w: 384, h: 384 };
   } else {
-    const d = await depthMap(state.id, art(info.get(state.id).url, 512));
+    const d = await depthMap(src(), state.upscale ? state.img : art(info.get(state.id).url, 512));
     out = { labels: depthLabels(d.data, state.k), w: d.w, h: d.h };
   }
   labelCache.set(key, out);
@@ -276,7 +302,7 @@ async function show() {
   const token = ++state.token;
   const want = state.mode;
   const name = want === 'peel' ? (state.fill ? 'AI LAYERS + FILL' : 'AI LAYERS') : want.toUpperCase();
-  const ready = want === 'peel' ? peelCache.has(peelKey()) : labelCache.has(`${state.id}|${want}|${state.k}`);
+  const ready = want === 'peel' ? peelCache.has(peelKey()) : labelCache.has(`${src()}|${want}|${state.k}`);
   if (want !== 'color' && !ready) {
     buildStack(maskCanvases(await labelsFor('color'))); // instant preview while the model works
     status('COLOR PREVIEW');
@@ -312,7 +338,10 @@ async function open(id) {
   try {
     const img = await loadImage(art(info.get(id).url, 1200));
     if (token !== state.token) return;
-    state.img = img;
+    state.cover = img;
+    if (state.upscale) status('UPSCALING');
+    await setSource();
+    if (token !== state.token) return;
     await show();
   } catch {
     if (token === state.token) status('COVER FAILED TO LOAD');
@@ -362,6 +391,24 @@ $('#fill').onclick = () => {
   state.fill = !state.fill;
   $('#fill').setAttribute('aria-pressed', state.fill);
   if (state.img) show();
+};
+$('#upscale').onclick = async () => {
+  state.upscale = !state.upscale;
+  $('#upscale').setAttribute('aria-pressed', state.upscale);
+  if (!state.cover) return;
+  const token = ++state.token;
+  if (state.upscale) status('UPSCALING');
+  try {
+    await setSource();
+  } catch (e) {
+    console.warn(e);
+    state.upscale = false;
+    $('#upscale').setAttribute('aria-pressed', false);
+    await setSource();
+    if (token === state.token) status('UPSCALE UNAVAILABLE HERE');
+    return;
+  }
+  if (token === state.token) show();
 };
 const setK = k => { state.k = Math.max(2, Math.min(8, k)); if (state.img) show(); };
 $('#less').onclick = () => setK(state.k - 1);
