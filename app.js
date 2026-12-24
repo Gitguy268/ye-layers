@@ -1,13 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ALBUMS, SINGLES } from './catalog.js';
-import { colorLabels, depthLabels, masks, toPlanar, toRGBA, decompose, keepPass, TILE, fillPlan, fillInput, fillPaste, FILL } from './layers.js';
+import { colorLabels, depthLabels, masks, toPlanar, toRGBA, decompose, keepPass, shrink, resize as scale, normalizeDepth, TILE, GUIDE, CHANNELS, fillPlan, fillInput, fillPaste, FILL } from './layers.js';
 
 const TRANSFORMERS = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2/+esm';
 const MODEL = 'onnx-community/depth-anything-v2-small';
 const ORT = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 const PEEL = 'https://huggingface.co/Lucasgitguy-co/Photo-Layer-2/resolve/ff7a5135347f8b187d703a2fe9f6570fba00dd2e/onnx/';
-// Photo-Layer-3-TileRefine (Apache-2.0): Photo-Layer-2 above is its frozen guide, this adds the 512 px edge refiner.
+// Photo-Layer-3-TileRefine 2.0 (Apache-2.0): Photo-Layer-2 above finds the subject, GUIDE_NET corrects it with depth, REFINE redraws the edges.
+const GUIDE_NET = new URL('./models/photo-layer-3-guide.onnx', import.meta.url).href;
 const REFINE = new URL('./models/photo-layer-3-tile.onnx', import.meta.url).href;
 // LaMa big-lama (Apache-2.0), Carve-Photos' ONNX export, pinned. 208 MB, only loaded when FILL is on.
 const LAMA = 'https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx';
@@ -118,20 +119,23 @@ const toCanvas = rgba => {
   return c;
 };
 
-async function depthMap(id, input) {
-  if (depthCache.has(id)) return depthCache.get(id);
+async function depthModel() {
   depthPipe ??= (async () => {
     const { pipeline } = await import(TRANSFORMERS);
     const progress_callback = p => {
-      if (p.status === 'progress' && p.file?.endsWith('.onnx') && state.mode === 'depth') status(`LOADING DEPTH ${Math.round(p.progress)}%`);
+      if (p.status === 'progress' && p.file?.endsWith('.onnx') && state.mode !== 'color') status(`LOADING DEPTH ${Math.round(p.progress)}%`);
     };
     if (navigator.gpu) {
       try { return await pipeline('depth-estimation', MODEL, { device: 'webgpu', dtype: 'fp16', progress_callback }); } catch {}
     }
     return pipeline('depth-estimation', MODEL, { device: 'wasm', dtype: 'q8', progress_callback });
   })();
-  let pipe;
-  try { pipe = await depthPipe; } catch (e) { depthPipe = null; throw e; }
+  try { return await depthPipe; } catch (e) { depthPipe = null; throw e; }
+}
+
+async function depthMap(id, input) {
+  if (depthCache.has(id)) return depthCache.get(id);
+  const pipe = await depthModel();
   if (state.mode === 'depth') status('READING DEPTH');
   const { depth } = await pipe(input);
   const d = { data: depth.data, w: depth.width, h: depth.height };
@@ -160,8 +164,8 @@ async function loadPeel() {
   // A worker keeps the page responsive during LaMa (~10 s a layer). It takes over input buffers, so arrays used again go in as copies.
   ort.env.wasm.proxy = true;
   const bytes = await download(PEEL + 'model.onnx', 33148856, 'AI LAYERS');
-  const [model, graphic, tile] = await Promise.all([bytes, PEEL + 'graphic.onnx', REFINE].map(m => ort.InferenceSession.create(m)));
-  return { ort, model, graphic, tile };
+  const [model, graphic, guide, tile] = await Promise.all([bytes, PEEL + 'graphic.onnx', GUIDE_NET, REFINE].map(m => ort.InferenceSession.create(m)));
+  return { ort, model, graphic, guide, tile };
 }
 
 async function loadFill(ort) {
@@ -198,17 +202,30 @@ async function peelLayers(img, most, fill) {
   let m;
   try { m = await peelModels; } catch (e) { peelModels = null; throw e; }
   if (state.mode === 'peel') status('PEELING');
-  const { ort, model, graphic, tile } = m;
+  const { ort, model, graphic, guide, tile } = m;
   const tensor = (data, dims) => new ort.Tensor('float32', data, dims);
   const parts = {
-    // shortcut: the canvas downscale stands in for cv2 INTER_AREA, so the 224 px guide differs slightly from the CLI's.
     async coarse(rgb) {
-      const small = toPlanar(pixels(toCanvas(toRGBA(rgb)), 224));
+      const small = shrink(rgb, 3, SIZE, SIZE, 224, 224);
       const out = await model.run({ image: tensor(small.slice(), [1, 3, 224, 224]) });
       return { rgb: small, alpha: out.logits.data.map(z => 1 / (1 + Math.exp(-z))), bg: out.background.data, w: 224, h: 224 };
     },
+    // Each pass reads the depth of what is left. The networks also trained without depth, so a failed download only costs quality.
+    async depth(rgb) {
+      try {
+        const { predicted_depth: d } = await (await depthModel())(toCanvas(toRGBA(rgb))), [h, w] = d.dims.slice(-2);
+        return scale(normalizeDepth(d.data), 1, w, h, SIZE, SIZE);
+      } catch (e) {
+        console.warn('AI LAYERS without depth', e);
+        return null;
+      }
+    },
+    async correct(x) {
+      const out = await guide.run({ features: tensor(x, [1, CHANNELS, GUIDE, GUIDE]) });
+      return { shift: out.shift.data, tint: out.tint.data };
+    },
     async patch(x) {
-      const out = await tile.run({ features: tensor(x, [1, 16, TILE, TILE]) });
+      const out = await tile.run({ features: tensor(x, [1, CHANNELS, TILE, TILE]) });
       return { alpha: out.alpha.data, fill: out.fill.data };
     },
     async graphic(rgb, color) {

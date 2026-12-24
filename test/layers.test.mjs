@@ -29,12 +29,31 @@ for (let i = 0; i < n; i++) assert.equal(m.reduce((s, x) => s + x[i * 4 + 3], 0)
 console.log('layers tests passed');
 
 // ---------- Photo-Layer-3 AI LAYERS ----------
-const { resize, toPlanar, toRGBA, blur, windows, keepPass, decompose } = await import('../layers.js');
+const { resize, toPlanar, toRGBA, blur, windows, keepPass, decompose, shrink, normalizeDepth, features } = await import('../layers.js');
 // align_corners=False: a 2x2 checker upscaled to 4x4 keeps corner values and blends the middle.
 const r = resize(Float32Array.from([0, 1, 1, 0]), 1, 2, 2, 4, 4);
 assert.equal(r[0], 0); assert.equal(r[3], 1); assert.ok(Math.abs(r[5] - 0.375) < 1e-6);
 assert.deepEqual(Array.from(resize(Float32Array.from([0.2, 0.4]), 2, 1, 1, 3, 3)).slice(0, 2).map(v => +v.toFixed(3)), [0.2, 0.2]);
 assert.deepEqual(Array.from(toRGBA(toPlanar(Uint8ClampedArray.from([10, 20, 30, 255])))), [10, 20, 30, 255]);
+
+// Area shrink: 3 to 2 pixels weighs the shared middle pixel by half, and a whole number of pixels is a plain mean.
+assert.deepEqual(Array.from(shrink(Float32Array.from([0, 3, 6]), 1, 3, 1, 2, 1)), [1, 5]);
+assert.deepEqual(Array.from(shrink(Float32Array.from([1, 3, 5, 7]), 1, 2, 2, 1, 1)), [4]);
+
+// Depth: percentiles become 0 and 1, whatever the scale, and a constant map stays finite.
+const ramp = normalizeDepth(Float32Array.from({ length: 101 }, (_, i) => 500 + 3 * i));
+assert.equal(ramp[0], 0); assert.equal(ramp[100], 1); assert.ok(Math.abs(ramp[50] - 0.5) < 1e-5);
+assert.ok(normalizeDepth(new Float32Array(9).fill(4)).every(v => v === 0));
+
+// Depth sits in the last two channels: plain, then relative to the background around it. No depth means zeros.
+{
+  const n = 128 * 128, a = new Float32Array(n), rgb = new Float32Array(3 * n).fill(0.5), near = new Float32Array(n);
+  a[64 * 128 + 64] = near[64 * 128 + 64] = 1;
+  const x = features(rgb, a, rgb, near, 128, 128);
+  assert.equal(x.length, 18 * n);
+  assert.equal(x[16 * n + 64 * 128 + 64], 1); assert.ok(x[17 * n + 64 * 128 + 64] > 0.99, 'the subject stands in front');
+  assert.ok(features(rgb, a, rgb, new Float32Array(n), 128, 128).subarray(16 * n).every(v => v === 0));
+}
 
 // Windows at 1024 px: three per axis, the last one clipped to 320 px, cores tile the axis exactly.
 assert.deepEqual(windows(1024, 80), [[0, 0, 432], [352, 432, 784], [704, 784, 1024]]);
@@ -70,6 +89,8 @@ const stubs = {
     for (let i = 0; i < n; i++) alpha[i] = small[i] > 0.8 ? 0.95 : 0.05;
     return { rgb: small, alpha, bg, w: s, h: s };
   },
+  async depth() { return null; },
+  async correct(x) { assert.equal(x.length, 18 * 256 * 256); return { shift: new Float32Array(256 * 256), tint: new Float32Array(3 * 256 * 256) }; },
   async patch(x) {
     patches++;
     const T = 512 * 512;
@@ -81,6 +102,11 @@ const p = await decompose(photo, W, W, stubs);
 assert.equal(p.flat, false); assert.equal(patches, 1, 'one padded window for a small image');
 assert.ok(p.alpha[32 * W + 32] > 0.8 && p.alpha[2 * W + 2] < 0.2, 'subject in, corner out');
 assert.ok(recomposes(p, photo, N) < 2e-3, 'photo layers recompose to the input');
+const raised = await decompose(photo, W, W, { ...stubs, depth: async () => new Float32Array(N).fill(0.5), patch: async x => { assert.equal(x[16 * 512 * 512], 0.5); return stubs.patch(x); } });
+assert.deepEqual(raised.alpha, p.alpha, 'depth reaches the refiner, and a stand-in that ignores it gives the same layers');
+const lifted = await decompose(photo, W, W, { ...stubs, correct: async () => ({ shift: new Float32Array(256 * 256).fill(9), tint: new Float32Array(3 * 256 * 256) }) });
+assert.ok(lifted.alpha[2 * W + 2] > 0.8, 'the guide correction can add a missed subject');
+patches = 1;
 const f = await decompose(flatImg, W, W, stubs);
 assert.equal(f.flat, true); assert.equal(patches, 1, 'a flat backdrop skips the refiner');
 assert.ok(recomposes(f, flatImg, N) < 2e-3, 'flat layers recompose to the input');

@@ -111,6 +111,27 @@ export function resize(src, c, w, h, W, H) {
   return out;
 }
 
+// Shrink a planar c-channel image by averaging the area under each new pixel (cv2 INTER_AREA).
+export function shrink(src, c, w, h, W, H) {
+  const pass = (from, n, N, lines, stride, step, to, toStride, toStep) => {
+    const f = n / N;
+    for (let i = 0; i < N; i++) {
+      const a = i * f, b = Math.min(n, a + f);
+      for (let l = 0; l < lines; l++) {
+        let sum = 0;
+        for (let k = Math.floor(a); k < b; k++) sum += from[l * step + k * stride] * (Math.min(b, k + 1) - Math.max(a, k));
+        to[l * toStep + i * toStride] = sum / f;
+      }
+    }
+  };
+  const out = new Float32Array(c * W * H), tmp = new Float32Array(W * h);
+  for (let ch = 0; ch < c; ch++) {
+    pass(src.subarray(ch * w * h), w, W, h, 1, w, tmp, 1, W);
+    pass(tmp, h, H, W, W, 1, out.subarray(ch * W * H), W, 1);
+  }
+  return out;
+}
+
 const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
 
 // RGBA bytes → planar RGB floats, and planar RGB (+ optional alpha) → RGBA bytes.
@@ -132,6 +153,8 @@ export function toRGBA(rgb, alpha) {
 // Arrays are planar float32 (channel, row, column). cv2 border rules are kept so the result matches the CLI:
 // blur and pyrDown mirror without repeating the edge (REFLECT_101), dilate and erode ignore outside pixels.
 export const TILE = 512;
+export const GUIDE = 256;
+export const CHANNELS = 18;
 
 const mirror = (i, n) => {
   if (n === 1) return 0;
@@ -211,9 +234,18 @@ function crop(src, c, W, H, x, y, w, h) {
   return out;
 }
 
-// The refiner's 16 input channels for one window: opacity, RGB, fill, then local background and
-// foreground colors estimated from confident pixels on each side, and how close each pixel is to them.
-export function features(rgb, alpha, fill, W, H) {
+// Relative depth has no fixed scale: put the 2nd to 98th percentile on 0 (far) to 1 (near), as depth.py does.
+export function normalizeDepth(d) {
+  const sorted = Float32Array.from(d).sort();
+  const at = q => { const p = q * (sorted.length - 1), i = Math.floor(p); return sorted[i] + (p - i) * (sorted[Math.min(i + 1, sorted.length - 1)] - sorted[i]); };
+  const low = at(0.02), span = Math.max(at(0.98) - low, 1e-6);
+  return Float32Array.from(d, v => clamp01((v - low) / span));
+}
+
+// The 18 input channels both networks read: opacity, RGB, fill, then local background and foreground colors
+// estimated from confident pixels on each side, how close each pixel is to them, and depth, plain and
+// relative to the local background.
+export function features(rgb, alpha, fill, depth, W, H) {
   const N = W * H;
   const endpoint = (weight, fallback) => {
     const stack = new Float32Array(4 * N);
@@ -222,8 +254,9 @@ export function features(rgb, alpha, fill, W, H) {
     for (let c = 0; c < 3; c++) for (let i = 0; i < N; i++) out[c * N + i] = (t[c * N + i] + 0.003 * fallback[c * N + i]) / (t[3 * N + i] + 0.003);
     return out;
   };
-  const bg = endpoint(alpha.map(a => (1 - a) ** 6), fill), fg = endpoint(alpha.map(a => a ** 6), rgb);
-  const x = new Float32Array(16 * N);
+  const behind = alpha.map(a => (1 - a) ** 6), bg = endpoint(behind, fill), fg = endpoint(alpha.map(a => a ** 6), rgb);
+  const far = blur(depth.map((d, i) => d * behind[i]), 1, W, H, 97), seen = blur(behind, 1, W, H, 97);
+  const x = new Float32Array(CHANNELS * N);
   for (let i = 0; i < N; i++) {
     let db = 0, df = 0, dot = 0, len = 0;
     x[i] = alpha[i] - 0.5;
@@ -234,6 +267,7 @@ export function features(rgb, alpha, fill, W, H) {
     }
     x[13 * N + i] = db / 3; x[14 * N + i] = df / 3;
     x[15 * N + i] = Math.min(2, Math.max(-1, dot / (len + 0.005)));
+    x[16 * N + i] = depth[i]; x[17 * N + i] = depth[i] - (far[i] + 0.003 * depth[i]) / (seen[i] + 0.003);
   }
   return x;
 }
@@ -249,8 +283,20 @@ export function windows(n, halo) {
   return out;
 }
 
+// tiles.guides: enlarge the 224 px matte and fill, after a whole-picture pass at 256 px corrects them with depth.
+async function guides(rgb, depth, g, W, H, correct) {
+  const S = GUIDE, x = features(shrink(rgb, 3, W, H, S, S), resize(g.alpha, 1, g.w, g.h, S, S), resize(g.fill, 3, g.w, g.h, S, S), shrink(depth, 1, W, H, S, S), S, S);
+  const { shift, tint } = await correct(x), up = (v, c, w, h) => resize(v, c, w, h, W, H);
+  const move = up(shift, 1, S, S), color = up(tint, 3, S, S);
+  const alpha = up(g.alpha, 1, g.w, g.h).map((v, i) => {
+    const o = Math.min(0.999, Math.max(0.001, v));
+    return 1 / (1 + (1 - o) / o * Math.exp(-move[i]));
+  });
+  return { alpha, fill: up(g.fill, 3, g.w, g.h).map((v, i) => clamp01(v + color[i])) };
+}
+
 // tiles.refine: run the refiner on windows that touch the uncertain band and blend it in.
-async function refine(rgb, a, fill, W, H, patch, progress) {
+async function refine(rgb, a, fill, depth, W, H, patch, progress) {
   const N = W * H, region = new Float32Array(N), binary = a.map(v => v >= 0.5 ? 1 : 0);
   const up = morph(binary, W, H, 1, true), down = morph(binary, W, H, 1, false);
   for (let i = 0; i < N; i++) region[i] = (a[i] > 0.06 && a[i] < 0.94) || up[i] !== down[i] ? 1 : 0;
@@ -265,8 +311,8 @@ async function refine(rgb, a, fill, W, H, patch, progress) {
   for (const [n, { x, y, x0, x1, y0, y1 }] of tiles.entries()) {
     progress?.(n + 1, tiles.length);
     const w = Math.min(TILE, W - x), h = Math.min(TILE, H - y);
-    const f = features(crop(rgb, 3, W, H, x, y, w, h), crop(a, 1, W, H, x, y, w, h), crop(fill, 3, W, H, x, y, w, h), w, h);
-    const out = await patch(w === TILE && h === TILE ? f : crop(f, 16, w, h, 0, 0, TILE, TILE));
+    const f = features(crop(rgb, 3, W, H, x, y, w, h), crop(a, 1, W, H, x, y, w, h), crop(fill, 3, W, H, x, y, w, h), crop(depth, 1, W, H, x, y, w, h), w, h);
+    const out = await patch(w === TILE && h === TILE ? f : crop(f, CHANNELS, w, h, 0, 0, TILE, TILE));
     const T = TILE * TILE;
     for (let r = y0; r < y1; r++) for (let q = x0; q < x1; q++) {
       const i = r * W + q, t = (r - y) * TILE + q - x, mix = band[i];
@@ -331,9 +377,10 @@ function borderColor(rgb, W, H) {
 }
 
 // tiles.decompose: one foreground (straight alpha) and what lies behind it, at full size.
-// coarse(rgb) → { alpha, bg, w, h } from the 224 px pass; patch(16-channel 512² features) → { alpha, fill };
+// coarse(rgb) → { rgb, alpha, bg, w, h } from the 224 px pass; depth(rgb) → normalized depth map, or null without one;
+// correct(18-channel 256² features) → { shift, tint }; patch(18-channel 512² features) → { alpha, fill };
 // graphic(rgb, color) → alpha for nearly flat backdrops.
-export async function decompose(rgb, W, H, { coarse, patch, graphic, progress }) {
+export async function decompose(rgb, W, H, { coarse, depth, correct, patch, graphic, progress }) {
   const N = W * H, { color, flat } = borderColor(rgb, W, H);
   let a, fill;
   if (flat) {
@@ -344,7 +391,9 @@ export async function decompose(rgb, W, H, { coarse, patch, graphic, progress })
     const g = await coarse(rgb), n = g.w * g.h, small = new Float32Array(3 * n);
     for (let c = 0; c < 3; c++) for (let i = 0; i < n; i++)
       small[c * n + i] = clamp01(g.rgb[c * n + i] + (g.bg[c * n + i] - g.rgb[c * n + i]) / Math.max(g.alpha[i], 0.001));
-    ({ alpha: a, plate: fill } = await refine(rgb, resize(g.alpha, 1, g.w, g.h, W, H), resize(small, 3, g.w, g.h, W, H), W, H, patch, progress));
+    const near = await depth(rgb) ?? new Float32Array(N);
+    const start = await guides(rgb, near, { ...g, fill: small }, W, H, correct);
+    ({ alpha: a, plate: fill } = await refine(rgb, start.alpha, start.fill, near, W, H, patch, progress));
     fill = complete(rgb, a, fill, W, H);
     // Raise opacity where the estimated background cannot explain a source channel.
     for (let i = 0; i < N; i++) {
