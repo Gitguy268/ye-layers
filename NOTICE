@@ -30,9 +30,11 @@ LaMa big-lama (ONNX, FILL only)  Apache-2.0   https://huggingface.co/Carve/LaMa-
 
 Bundled in models/
 -----------------
-photo-layer-3-tile.onnx          Apache-2.0   https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine
-  the TileRefiner (tile.* tensors) of Photo-Layer-3-TileRefine at revision
-  c264286cb2901101397aa37814aaa680e1630a9d, exported by models/export_tile.py.
+photo-layer-3-guide.onnx         Apache-2.0   https://huggingface.co/Lucasgitguy-co/Photo-Layer-3-TileRefine
+photo-layer-3-tile.onnx
+  the guide correction (guide.* tensors) and refiner (tile.* tensors) of
+  Photo-Layer-3-TileRefine v2.0 (model.safetensors, sha256
+  0295cbdfa117ada2271ae280e52d08c7355838282b8f60b70859139108628e88), exported by models/export_tile.py.
   Licence: models/LICENSE-Apache-2.0. The model's own notice: models/NOTICE-Photo-Layer-3
 lvw-coversr-x4-fp16.onnx         BSD-3-Clause https://huggingface.co/Lucasgitguy-co/LvW-CoverSR
   the fp16 ONNX file of LvW-CoverSR at revision e10a56030001779e74e683bbb3b4c4130050b4be. Its
